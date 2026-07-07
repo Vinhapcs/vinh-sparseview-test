@@ -101,23 +101,43 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         ssim_value = ssim(image, gt_image)
         loss = Ll1 + opt.lambda_dssim * (1.0 - ssim_value)
         # (Ablation) MASt3R Pearson Depth Loss
+        # Warmup guard: skip depth loss in the very early iterations where
+        # the Gaussians are not yet stable (avoids gradient explosions from
+        # near-zero rendered-depth variance).
+        # After warmup, linearly ramp the depth weight from 0 → lambda_depth
+        # over `depth_loss_rampup_iters` iterations to avoid abrupt loss jumps.
         cam_name_clean = str(viewpoint_cam.image_name).split('.')[0]
-        if cam_name_clean in mono_priors:
-            rendered_depth, _ = render_depth_map(viewpoint_cam, gaussians, pipe, background)
-            gt_depth_raw, gt_conf_raw = mono_priors[cam_name_clean]
+        depth_loss = None
+        if cam_name_clean in mono_priors and iteration >= opt.depth_loss_warmup_iter:
+            # Compute linear ramp-up factor in [0, 1].
+            iters_since_warmup = iteration - opt.depth_loss_warmup_iter
+            ramp_factor = min(1.0, iters_since_warmup / max(1, opt.depth_loss_rampup_iters))
+            depth_weight = opt.lambda_depth * ramp_factor
 
-            H_render, W_render = image.shape[1], image.shape[2]
-            gt_depth_resized = F.interpolate(
-                gt_depth_raw.unsqueeze(0).unsqueeze(0), 
-                size=(H_render, W_render), mode='bilinear', align_corners=False
-            ).squeeze()
-            gt_conf_resized = F.interpolate(
-                gt_conf_raw.unsqueeze(0).unsqueeze(0), 
-                size=(H_render, W_render), mode='bilinear', align_corners=False
-            ).squeeze()
+            if depth_weight > 0.0:
+                # Reuse the render package already computed above — no extra render.
+                rendered_depth, _ = render_depth_map(
+                    viewpoint_cam, gaussians, pipe, background,
+                    existing_render_pkg=render_pkg
+                )
+                gt_depth_raw, gt_conf_raw = mono_priors[cam_name_clean]
 
-            depth_loss = confidence_aware_pearson_loss(rendered_depth, gt_depth_resized, gt_conf_resized)
-            loss += opt.lambda_depth * depth_loss
+                H_render, W_render = image.shape[1], image.shape[2]
+                gt_depth_resized = F.interpolate(
+                    gt_depth_raw.unsqueeze(0).unsqueeze(0),
+                    size=(H_render, W_render), mode='bilinear', align_corners=False
+                ).squeeze()
+                # Clamp after interpolation: bilinear can produce slightly
+                # negative values near confidence=0 boundaries → NaN risk.
+                gt_conf_resized = F.interpolate(
+                    gt_conf_raw.unsqueeze(0).unsqueeze(0),
+                    size=(H_render, W_render), mode='bilinear', align_corners=False
+                ).squeeze().clamp(min=0.0)
+
+                depth_loss = confidence_aware_pearson_loss(
+                    rendered_depth, gt_depth_resized, gt_conf_resized
+                )
+                loss += depth_weight * depth_loss
         
         loss.backward()
         iter_end.record()
@@ -135,7 +155,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 progress_bar.close()
 
             # Log and save
-            training_report(dataset, tb_writer, iteration, loss, l1_loss, iter_start.elapsed_time(iter_end), testing_iterations, scene, render, (pipe, background))
+            training_report(dataset, tb_writer, iteration, loss, depth_loss, l1_loss, iter_start.elapsed_time(iter_end), testing_iterations, scene, render, (pipe, background))
             if (iteration in saving_iterations):
                 print("\n[ITER {}] Saving Gaussians".format(iteration))
                 scene.save(iteration)
@@ -183,10 +203,12 @@ def prepare_output_and_logger(args):
         print("Tensorboard not available: not logging progress")
     return tb_writer
 
-def training_report(args, tb_writer, iteration, loss, l1_loss, elapsed, testing_iterations, scene : Scene, renderFunc, renderArgs):
+def training_report(args, tb_writer, iteration, loss, depth_loss, l1_loss, elapsed, testing_iterations, scene : Scene, renderFunc, renderArgs):
     if tb_writer:
         # tb_writer.add_scalar('train_loss_patches/l1_loss', Ll1.item(), iteration)
         tb_writer.add_scalar('train_loss_patches/total_loss', loss.item(), iteration)
+        if depth_loss is not None:
+            tb_writer.add_scalar('train_loss_patches/depth_loss', depth_loss.item(), iteration)
         tb_writer.add_scalar('iter_time', elapsed, iteration)
 
     # Report test and samples of training set

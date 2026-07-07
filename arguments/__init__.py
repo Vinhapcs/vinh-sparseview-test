@@ -89,6 +89,9 @@ class OptimizationParams(ParamGroup):
         self.densify_until_iter = 10000
         self.densify_grad_threshold = 0.0005
         self.random_background = False
+        self.lambda_depth = 0.1
+        self.depth_loss_warmup_iter = 500
+        self.depth_loss_rampup_iters = 1000  # linear ramp-up duration after warmup
         super().__init__(parser, "Optimization Parameters")
 
 def get_combined_args(parser : ArgumentParser):
