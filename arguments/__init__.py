@@ -84,16 +84,21 @@ class OptimizationParams(ParamGroup):
         self.percent_dense = 0.01
         self.lambda_dssim = 0.2
         self.densification_interval = 100
-        self.opacity_reset_interval = 3000
         self.densify_from_iter = 500
-        self.densify_until_iter = 10000
-        self.densify_grad_threshold = 0.0005
         self.random_background = False
+        # --- Geometry prior losses (PGSR) ---
         self.lambda_depth = 0.05
         self.lambda_normal = 0.05
         self.lambda_flatten = 100.0
         self.depth_loss_warmup_iter = 500
         self.depth_loss_rampup_iters = 2000
+        # --- Fine-tuning mode for MASt3R dense init ---
+        self.opacity_reset_interval = 99999  # disabled: reset destroys MASt3R geometry
+        self.densify_until_iter = 4000       # stop spawning early; cloud already dense
+        self.densify_grad_threshold = 0.0008 # higher threshold = fewer new Gaussians
+        # --- DropGaussian fine-tuning ---
+        self.drop_rate_max = 0.05            # cap drop at 5% (was linear up to 20%)
+        self.drop_until_iter = 5000          # stop dropping after 5k iters
         super().__init__(parser, "Optimization Parameters")
 
 def get_combined_args(parser : ArgumentParser):

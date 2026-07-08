@@ -89,16 +89,22 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
         # and RGB losses act on the *same* subset of Gaussians.
         opacity = override_opacity
     elif is_train:
-        # Create initial compensation factor (1 for each Gaussian)
-        compensation = torch.ones(opacity.shape[0], dtype=torch.float32, device="cuda")
+        # Configurable drop schedule: ramp up to drop_rate_max, then stop at drop_until_iter.
+        # Defaults fall back to original behaviour when kwargs not supplied.
+        drop_rate_max  = getattr(render, "_drop_rate_max",  0.2)
+        drop_until_iter = getattr(render, "_drop_until_iter", 10000)
 
-        # Apply DropGaussian with compensation
-        drop_rate = 0.2 * (iteration/10000)
-        d = torch.nn.Dropout(p=drop_rate)
-        compensation = d(compensation)
+        if iteration is not None and iteration < drop_until_iter:
+            t = min(iteration / max(drop_until_iter, 1), 1.0)
+            drop_rate = drop_rate_max * t
+        else:
+            drop_rate = 0.0  # stop dropping after drop_until_iter
 
-        # Apply to opacity
-        opacity = opacity * compensation[:, None]
+        if drop_rate > 0.0:
+            compensation = torch.ones(opacity.shape[0], dtype=torch.float32, device="cuda")
+            d = torch.nn.Dropout(p=drop_rate)
+            compensation = d(compensation)
+            opacity = opacity * compensation[:, None]
 
     # Rasterize visible Gaussians to image, obtain their radii (on screen). 
     rendered_image, radii = rasterizer(

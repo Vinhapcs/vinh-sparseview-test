@@ -79,6 +79,13 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     bg_color = [1, 1, 1] if dataset.white_background else [0, 0, 0]
     background = torch.tensor(bg_color, dtype=torch.float32, device="cuda")
 
+    # Wire DropGaussian schedule from opt into the renderer via function attributes.
+    # This avoids changing the render() call signature throughout the codebase.
+    render._drop_rate_max   = getattr(opt, "drop_rate_max",   0.2)
+    render._drop_until_iter = getattr(opt, "drop_until_iter", 10000)
+    print(f"  DropGaussian schedule: max_rate={render._drop_rate_max:.0%}, "
+          f"stops at iter {render._drop_until_iter}")
+
     iter_start = torch.cuda.Event(enable_timing = True)
     iter_end = torch.cuda.Event(enable_timing = True)
 
