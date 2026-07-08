@@ -16,7 +16,7 @@ from scene.gaussian_model import GaussianModel
 from utils.sh_utils import eval_sh
 
 def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, scaling_modifier = 1.0, \
-           override_color = None, is_train=False, iteration=None):
+           override_color = None, override_opacity = None, is_train=False, iteration=None):
     """
     Render the scene. 
     
@@ -84,7 +84,11 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
         colors_precomp = override_color
 
     # DropGaussian
-    if is_train:
+    if override_opacity is not None:
+        # Reuse pre-dropped opacity from the RGB render pass so that depth
+        # and RGB losses act on the *same* subset of Gaussians.
+        opacity = override_opacity
+    elif is_train:
         # Create initial compensation factor (1 for each Gaussian)
         compensation = torch.ones(opacity.shape[0], dtype=torch.float32, device="cuda")
 
@@ -114,7 +118,8 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
         "render": rendered_image,
         "viewspace_points": screenspace_points,
         "visibility_filter" : (radii > 0).nonzero(),
-        "radii": radii
+        "radii": radii,
+        "dropped_opacity": opacity,  # post-dropout opacity for reuse in depth render
         }
     
     return out

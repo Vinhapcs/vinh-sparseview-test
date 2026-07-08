@@ -3,7 +3,8 @@ import torch.nn.functional as F
 from gaussian_renderer import render
 
 
-def render_depth_map(cam, gaussians, pipe, background, existing_render_pkg=None):
+def render_depth_map(cam, gaussians, pipe, background, existing_render_pkg=None,
+                     drop_opacity=None):
     """
     Compute a rendered depth map for `cam` using the alpha-compositing trick:
     encode each Gaussian's view-space depth as a "colour", render, then decode.
@@ -19,6 +20,11 @@ def render_depth_map(cam, gaussians, pipe, background, existing_render_pkg=None)
             this camera during the current iteration.  When provided the
             `visibility_filter` is read from it, **eliminating one redundant
             render call**.
+        drop_opacity (optional): Pre-dropped opacity tensor (N, 1) produced
+            by the RGB render pass.  **Must** be passed during training so
+            that the depth render uses the *same* DropGaussian mask as the
+            RGB render, keeping both losses consistent.  When None the
+            unmodified Gaussian opacity is used (inference / no-dropout case).
 
     Returns:
         rendered_depth (H, W): depth values in world-scale units.
@@ -79,11 +85,12 @@ def render_depth_map(cam, gaussians, pipe, background, existing_render_pkg=None)
     # ------------------------------------------------------------------ #
     # 3.  Encode depth as colour and render.                             #
     #                                                                      #
-    #     NOTE: depth render uses is_train=False (default) intentionally  #
-    #     — we must NOT apply a different DropGaussian dropout mask here, #
-    #     since the visibility_filter already comes from the training      #
-    #     render.  Using a fresh random dropout would create inconsistency #
-    #     between which Gaussians contribute to the RGB loss vs depth loss.#
+    #     CRITICAL: reuse the same DropGaussian dropout mask from the     #
+    #     RGB render pass by passing `drop_opacity` as the opacity        #
+    #     override.  This ensures the depth loss and the RGB loss act on  #
+    #     the *same* subset of Gaussians — preventing the contradictory   #
+    #     gradients that arose when depth saw all Gaussians while RGB saw  #
+    #     only the surviving ones.                                         #
     # ------------------------------------------------------------------ #
     depth_color = torch.zeros(
         (gaussians.get_xyz.shape[0], 3), device="cuda"
@@ -94,7 +101,7 @@ def render_depth_map(cam, gaussians, pipe, background, existing_render_pkg=None)
         cam, gaussians, pipe,
         torch.zeros(3, device="cuda"),
         override_color=depth_color,
-        # is_train=False (default): no DropGaussian dropout on depth render
+        override_opacity=drop_opacity,  # same mask as RGB render
     )
     rendered_depth = depth_pkg["render"][0] * z_max                    # decode
 

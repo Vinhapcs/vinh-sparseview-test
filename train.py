@@ -116,9 +116,12 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
             if depth_weight > 0.0:
                 # Reuse the render package already computed above — no extra render.
+                # Pass the dropped opacity so depth render uses the same
+                # DropGaussian mask as the RGB render (critical for consistency).
                 rendered_depth, _ = render_depth_map(
                     viewpoint_cam, gaussians, pipe, background,
-                    existing_render_pkg=render_pkg
+                    existing_render_pkg=render_pkg,
+                    drop_opacity=render_pkg["dropped_opacity"]
                 )
                 gt_depth_raw, gt_conf_raw = mono_priors[cam_name_clean]
 
