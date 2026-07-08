@@ -28,7 +28,8 @@ from torch import nn
 import copy
 import numpy as np
 import torch.nn.functional as F
-from utils.pi_gs_utils import render_depth_map, confidence_aware_pearson_loss
+from utils.pi_gs_utils import (render_depth_map, confidence_aware_pearson_loss,
+                               render_normal_map, confidence_aware_normal_loss)
 try:
     from torch.utils.tensorboard import SummaryWriter
     TENSORBOARD_FOUND = True
@@ -43,16 +44,34 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     print("Loading MASt3R Depth & Confidence Priors...")
     mono_priors = {}
     depth_dir = os.path.join(dataset.source_path, "depths")
-    conf_dir = os.path.join(dataset.source_path, "confidences")
+    conf_dir  = os.path.join(dataset.source_path, "confidences")
+    norm_dir  = os.path.join(dataset.source_path, "normals")
+    normal_priors = {}  # cam_name → gt_normal (3, H, W) in [-1,1]
     for cam in scene.getTrainCameras():
         cam_name = str(cam.image_name).split('.')[0]
         d_path = os.path.join(depth_dir, f"{cam_name}.npy")
-        c_path = os.path.join(conf_dir, f"{cam_name}.npy")
+        c_path = os.path.join(conf_dir,  f"{cam_name}.npy")
+        n_path = os.path.join(norm_dir,  f"{cam_name}.npy")
         if os.path.exists(d_path) and os.path.exists(c_path):
             mono_priors[cam_name] = (
                 torch.from_numpy(np.load(d_path)).float().cuda(),
                 torch.from_numpy(np.load(c_path)).float().cuda()
             )
+        # Normal map: (H, W, 3) uint8 [0,255] or float [0,1] → (3, H, W) [-1, 1]
+        if os.path.exists(n_path):
+            n_arr = np.load(n_path).astype(np.float32)
+            if n_arr.max() > 1.5:          # uint8 [0, 255] → [0, 1]
+                n_arr = n_arr / 255.0
+            if n_arr.ndim == 3 and n_arr.shape[-1] == 3:  # (H, W, 3) → (3, H, W)
+                n_arr = n_arr.transpose(2, 0, 1)
+            gt_normal = torch.from_numpy(n_arr).float().cuda() * 2.0 - 1.0  # → [-1,1]
+            normal_priors[cam_name] = F.normalize(
+                gt_normal, dim=0, eps=1e-6
+            )
+    if normal_priors:
+        print(f"  Loaded Omnidata normals for {len(normal_priors)} cameras.")
+    else:
+        print("  No Omnidata normal maps found — normal loss will be skipped.")
     gaussians.training_setup(opt)
     if checkpoint:
         (model_params, first_iter) = torch.load(checkpoint)
@@ -107,40 +126,61 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         # After warmup, linearly ramp the depth weight from 0 → lambda_depth
         # over `depth_loss_rampup_iters` iterations to avoid abrupt loss jumps.
         cam_name_clean = str(viewpoint_cam.image_name).split('.')[0]
-        depth_loss = None
-        if cam_name_clean in mono_priors and iteration >= opt.depth_loss_warmup_iter:
-            # Compute linear ramp-up factor in [0, 1].
+        H_render, W_render = image.shape[1], image.shape[2]
+        dropped_opacity    = render_pkg["dropped_opacity"]
+
+        # ---- shared ramp-up schedule for all geometry priors ----
+        depth_loss = normal_loss = None
+        if iteration >= opt.depth_loss_warmup_iter:
             iters_since_warmup = iteration - opt.depth_loss_warmup_iter
             ramp_factor = min(1.0, iters_since_warmup / max(1, opt.depth_loss_rampup_iters))
+        else:
+            ramp_factor = 0.0
+
+        # ---- Depth loss (MASt3R Pearson) ----
+        if ramp_factor > 0.0 and cam_name_clean in mono_priors:
             depth_weight = opt.lambda_depth * ramp_factor
+            rendered_depth, _ = render_depth_map(
+                viewpoint_cam, gaussians, pipe, background,
+                existing_render_pkg=render_pkg,
+                drop_opacity=dropped_opacity
+            )
+            gt_depth_raw, gt_conf_raw = mono_priors[cam_name_clean]
+            gt_depth_resized = F.interpolate(
+                gt_depth_raw.unsqueeze(0).unsqueeze(0),
+                size=(H_render, W_render), mode='bilinear', align_corners=False
+            ).squeeze()
+            gt_conf_resized = F.interpolate(
+                gt_conf_raw.unsqueeze(0).unsqueeze(0),
+                size=(H_render, W_render), mode='bilinear', align_corners=False
+            ).squeeze().clamp(min=0.0)
+            depth_loss = confidence_aware_pearson_loss(
+                rendered_depth, gt_depth_resized, gt_conf_resized
+            )
+            loss += depth_weight * depth_loss
 
-            if depth_weight > 0.0:
-                # Reuse the render package already computed above — no extra render.
-                # Pass the dropped opacity so depth render uses the same
-                # DropGaussian mask as the RGB render (critical for consistency).
-                rendered_depth, _ = render_depth_map(
-                    viewpoint_cam, gaussians, pipe, background,
-                    existing_render_pkg=render_pkg,
-                    drop_opacity=render_pkg["dropped_opacity"]
-                )
-                gt_depth_raw, gt_conf_raw = mono_priors[cam_name_clean]
-
-                H_render, W_render = image.shape[1], image.shape[2]
-                gt_depth_resized = F.interpolate(
-                    gt_depth_raw.unsqueeze(0).unsqueeze(0),
-                    size=(H_render, W_render), mode='bilinear', align_corners=False
-                ).squeeze()
-                # Clamp after interpolation: bilinear can produce slightly
-                # negative values near confidence=0 boundaries → NaN risk.
-                gt_conf_resized = F.interpolate(
-                    gt_conf_raw.unsqueeze(0).unsqueeze(0),
-                    size=(H_render, W_render), mode='bilinear', align_corners=False
-                ).squeeze().clamp(min=0.0)
-
-                depth_loss = confidence_aware_pearson_loss(
-                    rendered_depth, gt_depth_resized, gt_conf_resized
-                )
-                loss += depth_weight * depth_loss
+        # ---- Normal loss (Omnidata cosine similarity) ----
+        if ramp_factor > 0.0 and cam_name_clean in normal_priors:
+            normal_weight = opt.lambda_normal * ramp_factor
+            rendered_normal = render_normal_map(
+                viewpoint_cam, gaussians, pipe, background,
+                drop_opacity=dropped_opacity
+            )
+            gt_normal_raw = normal_priors[cam_name_clean]            # (3, H0, W0)
+            gt_normal_resized = F.interpolate(
+                gt_normal_raw.unsqueeze(0),
+                size=(H_render, W_render), mode='bilinear', align_corners=False
+            ).squeeze(0)                                             # (3, H, W)
+            gt_normal_resized = F.normalize(gt_normal_resized, dim=0, eps=1e-6)
+            # Reuse MASt3R confidence as spatial weight (already resized above)
+            if cam_name_clean in mono_priors:
+                conf_for_normal = gt_conf_resized
+            else:
+                conf_for_normal = torch.ones(H_render, W_render, device="cuda")
+            normal_loss = confidence_aware_normal_loss(
+                rendered_normal, gt_normal_resized, conf_for_normal
+            )
+            loss += normal_weight * normal_loss
         
         loss.backward()
         iter_end.record()
@@ -158,7 +198,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 progress_bar.close()
 
             # Log and save
-            training_report(dataset, tb_writer, iteration, loss, depth_loss, l1_loss, iter_start.elapsed_time(iter_end), testing_iterations, scene, render, (pipe, background))
+            training_report(dataset, tb_writer, iteration, loss, depth_loss, normal_loss, l1_loss, iter_start.elapsed_time(iter_end), testing_iterations, scene, render, (pipe, background))
             if (iteration in saving_iterations):
                 print("\n[ITER {}] Saving Gaussians".format(iteration))
                 scene.save(iteration)
@@ -206,12 +246,13 @@ def prepare_output_and_logger(args):
         print("Tensorboard not available: not logging progress")
     return tb_writer
 
-def training_report(args, tb_writer, iteration, loss, depth_loss, l1_loss, elapsed, testing_iterations, scene : Scene, renderFunc, renderArgs):
+def training_report(args, tb_writer, iteration, loss, depth_loss, normal_loss, l1_loss, elapsed, testing_iterations, scene : Scene, renderFunc, renderArgs):
     if tb_writer:
-        # tb_writer.add_scalar('train_loss_patches/l1_loss', Ll1.item(), iteration)
         tb_writer.add_scalar('train_loss_patches/total_loss', loss.item(), iteration)
         if depth_loss is not None:
             tb_writer.add_scalar('train_loss_patches/depth_loss', depth_loss.item(), iteration)
+        if normal_loss is not None:
+            tb_writer.add_scalar('train_loss_patches/normal_loss', normal_loss.item(), iteration)
         tb_writer.add_scalar('iter_time', elapsed, iteration)
 
     # Report test and samples of training set

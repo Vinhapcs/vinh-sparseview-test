@@ -3,6 +3,25 @@ import torch.nn.functional as F
 from gaussian_renderer import render
 
 
+# ---------------------------------------------------------------------------
+# Quaternion → Rotation matrix  (N, 4) wxyz → (N, 3, 3)
+# Using the standard closed-form formula; avoids any external dependency.
+# ---------------------------------------------------------------------------
+def _quat_to_rotmat(q):
+    """Convert unit quaternions (N, 4) in (w, x, y, z) order to (N, 3, 3)."""
+    w, x, y, z = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
+    # Normalise defensively
+    n = (w*w + x*x + y*y + z*z).clamp(min=1e-10).rsqrt()
+    w, x, y, z = w*n, x*n, y*n, z*n
+
+    R = torch.stack([
+        1 - 2*(y*y + z*z),   2*(x*y - w*z),       2*(x*z + w*y),
+            2*(x*y + w*z),   1 - 2*(x*x + z*z),   2*(y*z - w*x),
+            2*(x*z - w*y),       2*(y*z + w*x),   1 - 2*(x*x + y*y),
+    ], dim=-1).view(-1, 3, 3)                                # (N, 3, 3)
+    return R
+
+
 def render_depth_map(cam, gaussians, pipe, background, existing_render_pkg=None,
                      drop_opacity=None):
     """
@@ -169,3 +188,139 @@ def confidence_aware_pearson_loss(pred, target, conf):
     # 3. Clamp to the valid mathematical range to absorb any numerical overshoot.
     loss = (1.0 - pearson_correlation).clamp(0.0, 2.0)
     return loss
+
+
+# ===========================================================================
+# Normal-map rendering & loss
+# ===========================================================================
+
+def render_normal_map(cam, gaussians, pipe, background, drop_opacity=None):
+    """
+    Render a surface-normal map by alpha-compositing each Gaussian's
+    geometric normal, encoded as an RGB colour.
+
+    Normal estimation strategy
+    --------------------------
+    Each 3DGS Gaussian is a thin disc whose *thickness* direction is the
+    axis with the **smallest scale**.  That axis of the rotation matrix is
+    the best estimate of the local surface normal in world space.
+
+    Steps
+    -----
+    1. Convert quaternion rotations → 3×3 rotation matrices.
+    2. Identify the minimum-scale axis index per Gaussian.
+    3. Pick the corresponding column of the rotation matrix → n_world (N, 3).
+    4. Transform to camera space: n_cam = n_world @ R_cam  (row-vector layout).
+    5. Normalise and flip normals that point *away* from the camera so all
+       rendered normals face toward the viewer (resolves 180° sign ambiguity).
+    6. Map [-1, 1] → [0, 1] and alpha-composite via ``override_color``.
+    7. Decode rendered image back to [-1, 1] → rendered_normal (3, H, W).
+
+    Args:
+        cam         : Camera with ``world_view_transform`` (4, 4) row-major.
+        gaussians   : GaussianModel.
+        pipe        : Pipeline params.
+        background  : Background colour tensor (3,).
+        drop_opacity: Pre-dropped opacity (N, 1) from the RGB render pass.
+                      Pass this during training to keep all three losses on
+                      the same DropGaussian mask.
+
+    Returns:
+        rendered_normal (3, H, W) in camera space, values in [-1, 1].
+    """
+    N = gaussians.get_xyz.shape[0]
+
+    # ------------------------------------------------------------------
+    # 1. Rotation matrices from quaternions  (N, 3, 3)
+    # ------------------------------------------------------------------
+    quats = gaussians.get_rotation          # (N, 4)  w, x, y, z
+    R_gs  = _quat_to_rotmat(quats)          # (N, 3, 3) – columns are local axes
+
+    # ------------------------------------------------------------------
+    # 2. Smallest-scale axis → surface normal in world space  (N, 3)
+    # ------------------------------------------------------------------
+    scales     = gaussians.get_scaling      # (N, 3)
+    min_axis   = scales.argmin(dim=1)       # (N,)  index ∈ {0, 1, 2}
+
+    # Gather the corresponding column of R_gs for each Gaussian.
+    # R_gs[:, :, k] is the k-th local axis in world space.
+    min_axis_exp = min_axis[:, None, None].expand(N, 3, 1)   # (N, 3, 1)
+    n_world = R_gs.gather(2, min_axis_exp).squeeze(-1)        # (N, 3)
+
+    # ------------------------------------------------------------------
+    # 3. World → Camera space  (row-vector layout)
+    #    world_view_transform is (4, 4); upper-left (3, 3) is the rotation.
+    #    n_cam = n_world @ R_cam   (operates on row vectors)
+    # ------------------------------------------------------------------
+    R_cam  = cam.world_view_transform[:3, :3]                 # (3, 3)
+    n_cam  = n_world @ R_cam                                  # (N, 3)
+
+    # ------------------------------------------------------------------
+    # 4. Normalise + resolve 180° sign ambiguity
+    #    Normals must face the camera (negative z in 3DGS's camera space
+    #    where the camera looks along +z).  Flip those that don't.
+    # ------------------------------------------------------------------
+    n_cam = F.normalize(n_cam, dim=1, eps=1e-6)
+
+    # In 3DGS camera convention, z > 0 means "in front of camera".
+    # A surface normal pointing toward the viewer has z < 0 in cam space
+    # (it points back along the viewing ray). Flip where z > 0.
+    flip_mask = (n_cam[:, 2] > 0).float().unsqueeze(1)       # (N, 1)
+    n_cam = n_cam * (1.0 - 2.0 * flip_mask)                  # flip z>0 normals
+
+    # ------------------------------------------------------------------
+    # 5. Encode [-1, 1] → [0, 1] for the rasterizer
+    # ------------------------------------------------------------------
+    normal_rgb = 0.5 * n_cam + 0.5                            # (N, 3)
+
+    # ------------------------------------------------------------------
+    # 6. Alpha-composite via override_color (black background → decode cleanly)
+    # ------------------------------------------------------------------
+    normal_pkg = render(
+        cam, gaussians, pipe,
+        torch.zeros(3, device="cuda"),
+        override_color=normal_rgb,
+        override_opacity=drop_opacity,   # same DropGaussian mask as RGB render
+    )
+
+    # ------------------------------------------------------------------
+    # 7. Decode [0, 1] → [-1, 1]
+    # ------------------------------------------------------------------
+    rendered_normal = normal_pkg["render"] * 2.0 - 1.0        # (3, H, W)
+
+    # Re-normalise per-pixel (alpha-blending can slightly de-normalise).
+    rendered_normal = F.normalize(rendered_normal, dim=0, eps=1e-6)
+
+    return rendered_normal
+
+
+def confidence_aware_normal_loss(pred_normal, gt_normal, conf):
+    """
+    Confidence-weighted cosine-similarity loss between two normal maps.
+
+    Args:
+        pred_normal : (3, H, W) rendered normals in [-1, 1] (camera space).
+        gt_normal   : (3, H, W) Omnidata normals in [-1, 1] (camera space).
+        conf        : (H, W) or (1, H, W) MASt3R confidence weights ≥ 0.
+
+    Returns:
+        Scalar loss in [0, 1].  0 = perfect alignment, 1 = orthogonal.
+
+    Implementation notes
+    --------------------
+    * ``F.cosine_similarity`` with ``dim=0`` treats the channel axis as the
+      vector dimension, producing an (H, W) similarity map in [-1, 1].
+    * (1 - cos) ∈ [0, 2]; clamping to [0, 1] keeps the loss well-scaled
+      relative to the RGB losses.
+    * Using confidence as a *weight* (not a hard mask) lets high-confidence
+      regions dominate without discarding borderline pixels entirely.
+    """
+    conf = conf.squeeze(0).clamp(min=0.0)            # → (H, W)
+
+    # Per-pixel cosine error in [0, 2]; clamp to [0, 1] for stability.
+    cosine_error = (
+        1.0 - F.cosine_similarity(pred_normal, gt_normal, dim=0)
+    ).clamp(0.0, 1.0)                                # (H, W)
+
+    weighted_error = cosine_error * conf             # (H, W)
+    return weighted_error.sum() / (conf.sum() + 1e-6)

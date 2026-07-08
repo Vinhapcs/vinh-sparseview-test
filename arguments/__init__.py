@@ -90,6 +90,7 @@ class OptimizationParams(ParamGroup):
         self.densify_grad_threshold = 0.0005
         self.random_background = False
         self.lambda_depth = 0.05          # reduced: was 0.1, less aggressive depth supervision
+        self.lambda_normal = 0.05         # Omnidata normal supervision weight
         self.depth_loss_warmup_iter = 500
         self.depth_loss_rampup_iters = 2000  # extended: was 1000, smoother ramp-up
         super().__init__(parser, "Optimization Parameters")
