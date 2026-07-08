@@ -28,8 +28,7 @@ from torch import nn
 import copy
 import numpy as np
 import torch.nn.functional as F
-from utils.pi_gs_utils import (render_depth_map, confidence_aware_pearson_loss,
-                               render_normal_map, confidence_aware_normal_loss)
+from utils.pi_gs_utils import render_pgsr_depth_normal, confidence_aware_loss
 try:
     from torch.utils.tensorboard import SummaryWriter
     TENSORBOARD_FOUND = True
@@ -119,68 +118,59 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         Ll1 = l1_loss(image, gt_image)
         ssim_value = ssim(image, gt_image)
         loss = Ll1 + opt.lambda_dssim * (1.0 - ssim_value)
-        # (Ablation) MASt3R Pearson Depth Loss
-        # Warmup guard: skip depth loss in the very early iterations where
-        # the Gaussians are not yet stable (avoids gradient explosions from
-        # near-zero rendered-depth variance).
-        # After warmup, linearly ramp the depth weight from 0 → lambda_depth
-        # over `depth_loss_rampup_iters` iterations to avoid abrupt loss jumps.
+        # PGSR Depth & Normal Rendering
         cam_name_clean = str(viewpoint_cam.image_name).split('.')[0]
         H_render, W_render = image.shape[1], image.shape[2]
-        dropped_opacity    = render_pkg["dropped_opacity"]
+        dropped_opacity = render_pkg.get("dropped_opacity", None)
+
+        rendered_depth, rendered_normal, min_scales = render_pgsr_depth_normal(
+            viewpoint_cam, gaussians, pipe, background, drop_opacity=dropped_opacity
+        )
+
+        # Flattening Loss
+        flatten_loss = torch.mean(torch.abs(min_scales))
+        loss += opt.lambda_flatten * flatten_loss
 
         # ---- shared ramp-up schedule for all geometry priors ----
         depth_loss = normal_loss = None
         if iteration >= opt.depth_loss_warmup_iter:
             iters_since_warmup = iteration - opt.depth_loss_warmup_iter
             ramp_factor = min(1.0, iters_since_warmup / max(1, opt.depth_loss_rampup_iters))
-        else:
-            ramp_factor = 0.0
-
-        # ---- Depth loss (MASt3R Pearson) ----
-        if ramp_factor > 0.0 and cam_name_clean in mono_priors:
-            depth_weight = opt.lambda_depth * ramp_factor
-            rendered_depth, _ = render_depth_map(
-                viewpoint_cam, gaussians, pipe, background,
-                existing_render_pkg=render_pkg,
-                drop_opacity=dropped_opacity
-            )
-            gt_depth_raw, gt_conf_raw = mono_priors[cam_name_clean]
-            gt_depth_resized = F.interpolate(
-                gt_depth_raw.unsqueeze(0).unsqueeze(0),
-                size=(H_render, W_render), mode='bilinear', align_corners=False
-            ).squeeze()
-            gt_conf_resized = F.interpolate(
-                gt_conf_raw.unsqueeze(0).unsqueeze(0),
-                size=(H_render, W_render), mode='bilinear', align_corners=False
-            ).squeeze().clamp(min=0.0)
-            depth_loss = confidence_aware_pearson_loss(
-                rendered_depth, gt_depth_resized, gt_conf_resized
-            )
-            loss += depth_weight * depth_loss
-
-        # ---- Normal loss (Omnidata cosine similarity) ----
-        if ramp_factor > 0.0 and cam_name_clean in normal_priors:
-            normal_weight = opt.lambda_normal * ramp_factor
-            rendered_normal = render_normal_map(
-                viewpoint_cam, gaussians, pipe, background,
-                drop_opacity=dropped_opacity
-            )
-            gt_normal_raw = normal_priors[cam_name_clean]            # (3, H0, W0)
-            gt_normal_resized = F.interpolate(
-                gt_normal_raw.unsqueeze(0),
-                size=(H_render, W_render), mode='bilinear', align_corners=False
-            ).squeeze(0)                                             # (3, H, W)
-            gt_normal_resized = F.normalize(gt_normal_resized, dim=0, eps=1e-6)
-            # Reuse MASt3R confidence as spatial weight (already resized above)
-            if cam_name_clean in mono_priors:
-                conf_for_normal = gt_conf_resized
-            else:
-                conf_for_normal = torch.ones(H_render, W_render, device="cuda")
-            normal_loss = confidence_aware_normal_loss(
-                rendered_normal, gt_normal_resized, conf_for_normal
-            )
-            loss += normal_weight * normal_loss
+            
+            if ramp_factor > 0.0:
+                if cam_name_clean in mono_priors:
+                    gt_depth_raw, gt_conf_raw = mono_priors[cam_name_clean]
+                    gt_depth_resized = F.interpolate(
+                        gt_depth_raw.unsqueeze(0).unsqueeze(0),
+                        size=(H_render, W_render), mode='bilinear', align_corners=False
+                    ).squeeze()
+                    gt_conf_resized = F.interpolate(
+                        gt_conf_raw.unsqueeze(0).unsqueeze(0),
+                        size=(H_render, W_render), mode='bilinear', align_corners=False
+                    ).squeeze().clamp(min=0.0)
+                    
+                    depth_loss = confidence_aware_loss(
+                        rendered_depth, gt_depth_resized, gt_conf_resized, "pearson"
+                    )
+                    loss += opt.lambda_depth * ramp_factor * depth_loss
+                    
+                if cam_name_clean in normal_priors:
+                    gt_normal_raw = normal_priors[cam_name_clean]
+                    gt_normal_resized = F.interpolate(
+                        gt_normal_raw.unsqueeze(0),
+                        size=(H_render, W_render), mode='bilinear', align_corners=False
+                    ).squeeze(0)
+                    gt_normal_resized = F.normalize(gt_normal_resized, dim=0, eps=1e-6)
+                    
+                    if cam_name_clean in mono_priors:
+                        conf_for_normal = gt_conf_resized
+                    else:
+                        conf_for_normal = torch.ones(H_render, W_render, device="cuda")
+                        
+                    normal_loss = confidence_aware_loss(
+                        rendered_normal, gt_normal_resized, conf_for_normal, "cosine"
+                    )
+                    loss += opt.lambda_normal * ramp_factor * normal_loss
         
         loss.backward()
         iter_end.record()
