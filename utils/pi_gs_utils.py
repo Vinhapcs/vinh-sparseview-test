@@ -53,7 +53,9 @@ def render_pgsr_depth_normal(cam, gaussians, pipe, background, drop_opacity=None
     d_max = d_cam.max().clamp(min=1e-6)
     color_dist = (d_cam / d_max).unsqueeze(1).expand(-1, 3)
     
-    normal_pkg = render(cam, gaussians, pipe, torch.zeros(3, device="cuda"), override_color=color_normal, override_opacity=drop_opacity)
+    # For normal map, empty background MUST be 0.5 (which maps to 0 normal vector) 
+    # to avoid biasing semi-transparent regions to (-1, -1, -1) normal
+    normal_pkg = render(cam, gaussians, pipe, torch.full((3,), 0.5, device="cuda"), override_color=color_normal, override_opacity=drop_opacity)
     dist_pkg = render(cam, gaussians, pipe, torch.zeros(3, device="cuda"), override_color=color_dist, override_opacity=drop_opacity)
     
     rendered_normal_raw = normal_pkg["render"]
@@ -74,7 +76,7 @@ def render_pgsr_depth_normal(cam, gaussians, pipe, background, drop_opacity=None
     y = (2.0 * v / H - 1.0) * math.tan(cam.FoVy / 2.0)
     V_map = torch.stack([x, y, torch.ones_like(x)], dim=0)
     
-    denom = torch.sum(N_map * V_map, dim=0).clamp(min=1e-6)
+    denom = torch.abs(torch.sum(N_map * V_map, dim=0)).clamp(min=1e-6)
     unbiased_depth = D_map / denom
     
     # 6. Trả về 3 giá trị
@@ -92,9 +94,9 @@ def confidence_aware_loss(pred, target, conf, loss_type="pearson"):
         pred_c = pred - mu_pred
         target_c = target - mu_target
         
-        cov = (conf * pred_c * target_c).sum()
-        var_pred = (conf * pred_c ** 2).sum()
-        var_tgt = (conf * target_c ** 2).sum()
+        cov = (conf * pred_c * target_c).sum() / sum_conf
+        var_pred = (conf * pred_c ** 2).sum() / sum_conf
+        var_tgt = (conf * target_c ** 2).sum() / sum_conf
         
         eps = 1e-3
         eps_abs = 1e-6
@@ -107,7 +109,7 @@ def confidence_aware_loss(pred, target, conf, loss_type="pearson"):
         
     elif loss_type == "cosine":
         conf = conf.squeeze(0) if conf.dim() == 3 else conf
-        cosine_error = (1.0 - F.cosine_similarity(pred, target, dim=0)).clamp(0.0, 1.0)
+        cosine_error = (1.0 - F.cosine_similarity(pred, target, dim=0)).clamp(0.0, 2.0)
         weighted_error = cosine_error * conf
         return weighted_error.sum() / (conf.sum() + 1e-6)
     

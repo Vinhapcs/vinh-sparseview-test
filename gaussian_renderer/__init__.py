@@ -83,28 +83,6 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
     else:
         colors_precomp = override_color
 
-    # DropGaussian
-    if override_opacity is not None:
-        # Reuse pre-dropped opacity from the RGB render pass so that depth
-        # and RGB losses act on the *same* subset of Gaussians.
-        opacity = override_opacity
-    elif is_train:
-        # Configurable drop schedule: ramp up to drop_rate_max, then stop at drop_until_iter.
-        # Defaults fall back to original behaviour when kwargs not supplied.
-        drop_rate_max  = getattr(render, "_drop_rate_max",  0.2)
-        drop_until_iter = getattr(render, "_drop_until_iter", 10000)
-
-        if iteration is not None and iteration < drop_until_iter:
-            t = min(iteration / max(drop_until_iter, 1), 1.0)
-            drop_rate = drop_rate_max * t
-        else:
-            drop_rate = 0.0  # stop dropping after drop_until_iter
-
-        if drop_rate > 0.0:
-            compensation = torch.ones(opacity.shape[0], dtype=torch.float32, device="cuda")
-            d = torch.nn.Dropout(p=drop_rate)
-            compensation = d(compensation)
-            opacity = opacity * compensation[:, None]
 
     # Rasterize visible Gaussians to image, obtain their radii (on screen). 
     rendered_image, radii = rasterizer(
@@ -125,7 +103,6 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
         "viewspace_points": screenspace_points,
         "visibility_filter" : (radii > 0).nonzero(),
         "radii": radii,
-        "dropped_opacity": opacity,  # post-dropout opacity for reuse in depth render
         }
     
     return out

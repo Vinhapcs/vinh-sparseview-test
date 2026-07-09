@@ -64,6 +64,13 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             if n_arr.ndim == 3 and n_arr.shape[-1] == 3:  # (H, W, 3) → (3, H, W)
                 n_arr = n_arr.transpose(2, 0, 1)
             gt_normal = torch.from_numpy(n_arr).float().cuda() * 2.0 - 1.0  # → [-1,1]
+            
+            # Omnidata normals are OpenGL (+X Right, +Y Up, +Z towards viewer).
+            # 3DGS normals are OpenCV (+X Right, +Y Down, +Z forward).
+            # We must flip Y and Z axes to align them.
+            gt_normal[1, :, :] *= -1.0
+            gt_normal[2, :, :] *= -1.0
+            
             normal_priors[cam_name] = F.normalize(
                 gt_normal, dim=0, eps=1e-6
             )
@@ -79,12 +86,6 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     bg_color = [1, 1, 1] if dataset.white_background else [0, 0, 0]
     background = torch.tensor(bg_color, dtype=torch.float32, device="cuda")
 
-    # Wire DropGaussian schedule from opt into the renderer via function attributes.
-    # This avoids changing the render() call signature throughout the codebase.
-    render._drop_rate_max   = getattr(opt, "drop_rate_max",   0.2)
-    render._drop_until_iter = getattr(opt, "drop_until_iter", 10000)
-    print(f"  DropGaussian schedule: max_rate={render._drop_rate_max:.0%}, "
-          f"stops at iter {render._drop_until_iter}")
 
     iter_start = torch.cuda.Event(enable_timing = True)
     iter_end = torch.cuda.Event(enable_timing = True)
@@ -128,10 +129,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         # PGSR Depth & Normal Rendering
         cam_name_clean = str(viewpoint_cam.image_name).split('.')[0]
         H_render, W_render = image.shape[1], image.shape[2]
-        dropped_opacity = render_pkg.get("dropped_opacity", None)
-
         rendered_depth, rendered_normal, min_scales = render_pgsr_depth_normal(
-            viewpoint_cam, gaussians, pipe, background, drop_opacity=dropped_opacity
+            viewpoint_cam, gaussians, pipe, background
         )
 
         # Flattening Loss
