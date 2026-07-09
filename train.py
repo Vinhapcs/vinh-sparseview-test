@@ -29,7 +29,12 @@ import copy
 import numpy as np
 import torch.nn.functional as F
 from utils.pi_gs_utils import render_pgsr_depth_normal, confidence_aware_loss, get_jittered_camera, tv_loss
-import lpips
+try:
+    import lpips
+    LPIPS_FOUND = True
+except ImportError:
+    LPIPS_FOUND = False
+    print("[Warning] lpips not found. LPIPS loss will be disabled. Install with: pip install lpips")
 try:
     from torch.utils.tensorboard import SummaryWriter
     TENSORBOARD_FOUND = True
@@ -87,9 +92,12 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     bg_color = [1, 1, 1] if dataset.white_background else [0, 0, 0]
     background = torch.tensor(bg_color, dtype=torch.float32, device="cuda")
 
-    print("Initializing LPIPS network...")
-    lpips_net = lpips.LPIPS(net="vgg").cuda()
-    lpips_net.requires_grad_(False)
+    if LPIPS_FOUND:
+        print("Initializing LPIPS network...")
+        lpips_net = lpips.LPIPS(net="vgg").cuda()
+        lpips_net.requires_grad_(False)
+    else:
+        lpips_net = None
 
     iter_start = torch.cuda.Event(enable_timing = True)
     iter_end = torch.cuda.Event(enable_timing = True)
@@ -132,10 +140,11 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         loss = Ll1 + opt.lambda_dssim * (1.0 - ssim_value)
         
         # LPIPS Loss
-        image_lpips = image.unsqueeze(0) * 2.0 - 1.0
-        gt_image_lpips = gt_image.unsqueeze(0) * 2.0 - 1.0
-        loss_lpips = lpips_net(image_lpips, gt_image_lpips).mean()
-        loss += opt.lambda_lpips * loss_lpips
+        if lpips_net is not None:
+            image_lpips = image.unsqueeze(0) * 2.0 - 1.0
+            gt_image_lpips = gt_image.unsqueeze(0) * 2.0 - 1.0
+            loss_lpips = lpips_net(image_lpips, gt_image_lpips).mean()
+            loss += opt.lambda_lpips * loss_lpips
 
         # Pseudo-View Jittering
         if iteration % opt.jitter_interval == 0:
