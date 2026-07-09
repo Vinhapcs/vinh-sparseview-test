@@ -28,7 +28,8 @@ from torch import nn
 import copy
 import numpy as np
 import torch.nn.functional as F
-from utils.pi_gs_utils import render_pgsr_depth_normal, confidence_aware_loss
+from utils.pi_gs_utils import render_pgsr_depth_normal, confidence_aware_loss, get_jittered_camera, tv_loss
+import lpips
 try:
     from torch.utils.tensorboard import SummaryWriter
     TENSORBOARD_FOUND = True
@@ -86,6 +87,9 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     bg_color = [1, 1, 1] if dataset.white_background else [0, 0, 0]
     background = torch.tensor(bg_color, dtype=torch.float32, device="cuda")
 
+    print("Initializing LPIPS network...")
+    lpips_net = lpips.LPIPS(net="vgg").cuda()
+    lpips_net.requires_grad_(False)
 
     iter_start = torch.cuda.Event(enable_timing = True)
     iter_end = torch.cuda.Event(enable_timing = True)
@@ -126,6 +130,23 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         Ll1 = l1_loss(image, gt_image)
         ssim_value = ssim(image, gt_image)
         loss = Ll1 + opt.lambda_dssim * (1.0 - ssim_value)
+        
+        # LPIPS Loss
+        image_lpips = image.unsqueeze(0) * 2.0 - 1.0
+        gt_image_lpips = gt_image.unsqueeze(0) * 2.0 - 1.0
+        loss_lpips = lpips_net(image_lpips, gt_image_lpips).mean()
+        loss += opt.lambda_lpips * loss_lpips
+
+        # Pseudo-View Jittering
+        if iteration % opt.jitter_interval == 0:
+            jittered_cam = get_jittered_camera(viewpoint_cam, opt.jitter_epsilon)
+            jitter_pkg = render(jittered_cam, gaussians, pipe, background)
+            jittered_image = jitter_pkg["render"]
+            consistency_loss = l1_loss(jittered_image, image.detach())
+            smoothness_loss = tv_loss(jittered_image)
+            jitter_loss = consistency_loss + 0.1 * smoothness_loss
+            loss += opt.lambda_jitter * jitter_loss
+
         # PGSR Depth & Normal Rendering
         cam_name_clean = str(viewpoint_cam.image_name).split('.')[0]
         H_render, W_render = image.shape[1], image.shape[2]

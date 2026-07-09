@@ -99,6 +99,11 @@ class OptimizationParams(ParamGroup):
         # --- DropGaussian fine-tuning ---
         self.drop_rate_max = 0.05            # cap drop at 5% (was linear up to 20%)
         self.drop_until_iter = 5000          # stop dropping after 5k iters
+        # --- Novel View Regularization ---
+        self.lambda_lpips = 0.05
+        self.lambda_jitter = 0.05
+        self.jitter_interval = 2
+        self.jitter_epsilon = 0.005
         super().__init__(parser, "Optimization Parameters")
 
 def get_combined_args(parser : ArgumentParser):

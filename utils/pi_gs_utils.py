@@ -2,6 +2,7 @@ import math
 import torch
 import torch.nn.functional as F
 from gaussian_renderer import render
+import copy
 
 
 # ---------------------------------------------------------------------------
@@ -115,3 +116,28 @@ def confidence_aware_loss(pred, target, conf, loss_type="pearson"):
     
     else:
         raise ValueError(f"Unknown loss_type: {loss_type}")
+
+def get_jittered_camera(cam, epsilon=0.005):
+    """
+    Tạo một camera ảo rung lắc bằng cách xê dịch camera_center.
+    """
+    jittered_cam = copy.deepcopy(cam)
+    noise = (torch.rand(3, device="cuda") - 0.5) * 2.0 * epsilon
+    jittered_cam.camera_center = cam.camera_center + noise
+    
+    R = cam.world_view_transform[:3, :3]
+    T_new = cam.world_view_transform[3, :3] - torch.matmul(noise, R)
+    
+    jittered_cam.world_view_transform[3, :3] = T_new
+    jittered_cam.full_proj_transform = jittered_cam.world_view_transform.unsqueeze(0).bmm(jittered_cam.projection_matrix.unsqueeze(0)).squeeze(0)
+    
+    return jittered_cam
+
+def tv_loss(image):
+    """
+    Tính Total Variation Loss để làm mượt ảnh dự đoán.
+    image shape: (C, H, W)
+    """
+    h_tv = torch.mean(torch.abs(image[:, 1:, :] - image[:, :-1, :]))
+    w_tv = torch.mean(torch.abs(image[:, :, 1:] - image[:, :, :-1]))
+    return h_tv + w_tv
